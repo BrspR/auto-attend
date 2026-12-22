@@ -17,6 +17,8 @@ Once registered + set up, they get:
   /log     — last lines from their personal log
   /classes — show selected classes
   /setup   — redo class selection
+  /poll    — turn poll answering on/off
+  /khaste  — turn saying خسته نباشید on/off
   /help    — list commands
 
 Nobody can see another user's data. Unauthed messages are silently
@@ -24,12 +26,14 @@ rejected with a "send /token <code>" prompt.
 """
 import asyncio
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 
 import config
 import notify
 import state
+import switches
 import users
 
 logger = logging.getLogger(__name__)
@@ -83,6 +87,8 @@ HELP_AUTHED = (
     "/setup — تغییر کلاس‌ها\n"
     "/start — روشن‌کردن حاضری خودکار\n"
     "/stop — خاموش‌کردن حاضری\n"
+    "/poll — روشن/خاموش‌کردن جواب به نظرسنجی\n"
+    "/khaste — روشن/خاموش‌کردن «خسته نباشید»\n"
     "/help — نمایش دستورها"
 )
 
@@ -165,6 +171,7 @@ def build_status(chat_id: str) -> str:
         parts.append(f"📚 {len(cls_list)} کلاس انتخاب شده")
     if total:
         parts.append(f"امروز: {done}/{total} حاضری ثبت شده")
+    parts.append(switches.describe(chat_id))
     return "\n".join(parts)
 
 
@@ -267,6 +274,12 @@ async def dispatch(text: str, chat_id, msg_id, on_register=None, on_stop=None) -
                 return "👋 خوش اومدی! یوزر سامانه‌ت (LMS) رو بفرست."
             return "❌ این کد معتبر نیست یا قبلاً استفاده شده."
         return HELP_UNAUTHED
+
+    # --- in-class switches (the single-user owner has no registration) ---
+    if users.is_registered(cid) or cid == os.getenv("BALE_CHAT_ID", "").strip():
+        reply = switches.command(t, cid)
+        if reply:
+            return reply
 
     # --- reject unauthed users for everything else ---
     if not users.is_registered(cid):
@@ -423,7 +436,7 @@ async def _handle_onboarding(cid: str, text: str, msg_id, on_register) -> str:
             reply = ""
 
         st["step"] = "nima"
-        return reply + ("آیا کلاسی در نیما (lms.aut.ac.ir) داری?\n"
+        return reply + ("کلاس‌های بالا روی نیما هم خودکار چک می‌شن.\nکلاس دیگه‌ای فقط در نیما (lms.aut.ac.ir) داری?\n"
                         "اگه آره، اسم‌شون رو بفرست (هر خط یکی).\n"
                         "اگه نه، بزن skip.")
 

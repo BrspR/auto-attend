@@ -11,9 +11,8 @@ login/context. Presence holds (staying in the room for the whole class) are NEVE
 skipped or capped — being visibly present in the BBB room for the full class is the
 whole point, so the box must simply be sized for the worst-case overlap.
 
-PENDING LIVE VERIFICATION: the live-session detection and the whole BBB in-room layer
-have never run in a real class yet. Treat first runs as best-effort; the bbb_debug_*
-dumps capture the real DOM for fixing selectors.
+Teachers use both systems, sometimes for the same course, so every sweep looks for each
+class on Fararoom (BigBlueButton) AND on Nima.
 """
 import asyncio
 import logging
@@ -25,7 +24,7 @@ import notify
 import state
 import users
 from commands import append_user_log
-from lms_main import LMSMain
+from lms_main import LMSMain, parse_lesson_url
 from lms_nima import LMSNima
 
 logger = logging.getLogger(__name__)
@@ -47,12 +46,15 @@ class UserWorker:
         self.nima_classes: list[dict] = []   # [{name}] — Nima
         self.held: dict[str, float] = {}     # lesson_url -> hold_until_ts
         self.nima_held: dict[str, float] = {}  # nima_name -> hold_until_ts
+        self._term_checked = None            # date of the last new-semester check
         self.running = True
+        self._wake = asyncio.Event()         # set to end the pause between sweeps
         self._hold_tasks: set = set()        # live hold tasks, cancelled on /stop
 
     def shutdown(self):
         """Stop the check loop AND cancel any in-flight presence holds."""
         self.running = False
+        self._wake.set()
         for t in list(self._hold_tasks):
             t.cancel()
 
@@ -114,53 +116,86 @@ class UserWorker:
         return window_start <= now <= window_end
 
     # ---- one Fararoom + Nima sweep ----
+    async def _sync_term(self, lms: LMSMain):
+        """Once a day: when a new semester has started, replace last term's classes with
+        this term's (their old URLs can never go live again)."""
+        today = datetime.now(tz=config.TIMEZONE).date()
+        if self._term_checked == today:
+            return
+        lessons = await lms.list_all_lessons()
+        if not lessons:
+            return   # login/API problem or nothing enrolled yet — try again next sweep
+        self._term_checked = today
+        term = parse_lesson_url(lessons[0]["url"])[0]
+        stored = [parse_lesson_url(c["url"]) for c in self.main_classes]
+        if not stored or any(p and p[0] == term for p in stored):
+            return
+        users.set_classes(self.chat_id, [{**l, "lms": "main"} for l in lessons])
+        self._load_classes()
+        logger.info(f"[user {self.chat_id}] new term {term}: {len(lessons)} classes loaded")
+        append_user_log(self.chat_id, f"📚 ترم جدید: {len(lessons)} کلاس جایگزین شد")
+        names = "\n".join(f"  • {l['name']}" for l in lessons)
+        await notify.send_async(
+            f"📚 ترم جدید شروع شده؛ کلاس‌های این ترم جایگزین شدن:\n{names}\n\nبرای تغییر: /setup",
+            chat_id=self.chat_id)
+
+    async def _reject_credentials(self):
+        """CAS refused the password: stop, instead of retrying until the account locks."""
+        if not self.running:
+            return
+        self.running = False
+        self._wake.set()
+        append_user_log(self.chat_id, "❌ دانشگاه یوزر/رمز رو قبول نکرد — ربات متوقف شد")
+        await notify.send_async("❌ دانشگاه یوزر یا رمزت رو قبول نکرد؛ ربات متوقف شد. رمزت عوض شده؟",
+                                chat_id=self.chat_id)
+
     async def _check_cycle(self):
-        # --- Fararoom classes: ONE login/context for the whole sweep ---
-        to_check = [
-            l for l in self.main_classes
-            if self.held.get(l["url"], 0) <= time.time()
-        ]
+        now = time.time()
+        # --- Fararoom: ONE login/context for the whole sweep ---
         live: dict[str, bool] = {}
-        if to_check:
-            async with _check_sem:
-                lms = LMSMain(self.username, self.password)
-                try:
-                    await lms.start()
+        async with _check_sem:
+            lms = LMSMain(self.username, self.password)
+            try:
+                await lms.start()
+                await self._sync_term(lms)
+                to_check = [l for l in self.main_classes if self.held.get(l["url"], 0) <= now]
+                if not lms.bad_credentials:
                     live = await lms.check_live_many(to_check)
-                except Exception as e:
-                    logger.warning(f"[user {self.chat_id}] fararoom sweep error: {e}")
-                finally:
-                    await lms.stop()
-        for lesson in to_check:
+            except Exception as e:
+                logger.warning(f"[user {self.chat_id}] fararoom sweep error: {e}")
+            finally:
+                await lms.stop()
+        if lms.bad_credentials:
+            await self._reject_credentials()
+            return
+        for lesson in self.main_classes:
             if live.get(lesson["url"]):
                 self._spawn_main_hold(lesson)
 
-        # --- Nima classes ---
-        for nima_cls in self.nima_classes:
-            nima_name = nima_cls["name"]
-            if self.nima_held.get(nima_name, 0) > time.time():
-                continue
-            if not self._in_nima_window(nima_cls):
-                continue
+        # --- Nima: one page shows every started session. Classes the user added by hand
+        # are matched by name inside their own time window. ---
+        wanted = {l["name"]: (self.held, l["url"]) for l in self.main_classes}
+        for c in self.nima_classes:
+            if self._in_nima_window(c):
+                wanted.setdefault(c["name"], (self.nima_held, c["name"]))
+        wanted = {n: (held, key) for n, (held, key) in wanted.items() if held.get(key, 0) <= now}
+        if not wanted:
+            return
+        started: dict[str, str] = {}
+        async with _check_sem:
+            nima = LMSNima(self.username, self.password)
             try:
-                async with _check_sem:
-                    nima = LMSNima(self.username, self.password)
-                    attended = False
-                    try:
-                        await nima.start()
-                        attended = await nima.attend_class(nima_name, [nima_name])
-                    except Exception as e:
-                        logger.warning(f"[user {self.chat_id}] nima check {nima_name} error: {e}")
-                    if attended and self.running:
-                        self.nima_held[nima_name] = time.time() + HOLD_SECS
-                        state.set_status(nima_name, "attended", chat_id=self.chat_id)
-                        append_user_log(self.chat_id, f"✅ حاضری نیما ثبت شد: {nima_name}")
-                        await notify.send_async(f"✅ حاضری نیما ثبت شد: {nima_name}", chat_id=self.chat_id)
-                        self._track(self._nima_hold(nima, nima_name))  # hold owns the browser now
-                    else:
-                        await nima.stop()
+                await nima.start()
+                started = await nima.find_live(list(wanted))
             except Exception as e:
-                logger.warning(f"[user {self.chat_id}] nima {nima_name} error: {e}")
+                logger.warning(f"[user {self.chat_id}] nima sweep error: {e}")
+            finally:
+                await nima.stop()
+        if nima.bad_credentials:
+            await self._reject_credentials()
+            return
+        for name in started:
+            self._spawn_nima_hold(name, *wanted[name])
 
     def _spawn_main_hold(self, lesson: dict):
         name, url = lesson["name"], lesson["url"]
@@ -180,6 +215,8 @@ class UserWorker:
                 except Exception as e:
                     logger.warning(f"[user {self.chat_id}] join {name} error: {e}")
                 if not ok:
+                    if lms.bad_credentials:
+                        await self._reject_credentials()
                     self.held.pop(url, None)  # let the next check cycle retry
                     state.set_status(name, "failed", chat_id=self.chat_id)
                     append_user_log(self.chat_id, f"⚠️ ورود به {name} نشد — دوباره تلاش می‌کنم")
@@ -193,9 +230,14 @@ class UserWorker:
                 # Presence hold (stay in room + polls + خسته نباشید) — ALWAYS runs;
                 # being present for the whole class is non-negotiable.
                 try:
-                    await lms.attend_and_hold(name, [], url, time.time() + HOLD_SECS, chat_id=self.chat_id)
+                    reason = await lms.attend_and_hold(name, [], url, time.time() + HOLD_SECS, chat_id=self.chat_id)
                 except Exception as e:
+                    reason = "error"
                     logger.warning(f"[user {self.chat_id}] hold {name} error: {e}")
+                # Out of the room: let the next sweep look again (teacher re-opened it, or
+                # we crashed) — unless the teacher removed us on purpose.
+                if reason != "kicked":
+                    self.held.pop(url, None)
             finally:
                 try:
                     await lms.stop()
@@ -204,17 +246,36 @@ class UserWorker:
 
         self._track(_hold())
 
-    async def _nima_hold(self, nima: LMSNima, name: str):
-        try:
+    def _spawn_nima_hold(self, name: str, held: dict, key: str):
+        held[key] = time.time() + HOLD_SECS
+
+        async def _hold():
+            nima = LMSNima(self.username, self.password)
             try:
+                await nima.start()
+                if not await nima.attend_class(name, [name]):
+                    if nima.bad_credentials:
+                        await self._reject_credentials()
+                    elif name in nima.present_elsewhere:
+                        append_user_log(self.chat_id, f"👤 خودت سر کلاس {name} هستی — وارد نشدم")
+                    else:
+                        state.set_status(name, "failed", chat_id=self.chat_id)
+                        append_user_log(self.chat_id, f"⚠️ ورود به {name} (نیما) نشد — دوباره تلاش می‌کنم")
+                    return
+                state.set_status(name, "attended", chat_id=self.chat_id)
+                append_user_log(self.chat_id, f"✅ حاضری نیما ثبت شد: {name}")
+                await notify.send_async(f"✅ حاضری نیما ثبت شد: {name}", chat_id=self.chat_id)
                 await nima.attend_and_hold(name, [name], time.time() + HOLD_SECS, chat_id=self.chat_id)
             except Exception as e:
                 logger.warning(f"[user {self.chat_id}] nima hold {name} error: {e}")
-        finally:
-            try:
-                await nima.stop()
-            except Exception:
-                pass
+            finally:
+                held.pop(key, None)   # let the next sweep look again
+                try:
+                    await nima.stop()
+                except Exception:
+                    pass
+
+        self._track(_hold())
 
     # ---- main loop ----
     async def run(self):
@@ -249,4 +310,7 @@ class UserWorker:
                     await self._check_cycle()
                 except Exception as e:
                     logger.warning(f"[user {self.chat_id}] check cycle error: {e}")
-            await asyncio.sleep(self._sleep_until_next())
+            try:
+                await asyncio.wait_for(self._wake.wait(), self._sleep_until_next())
+            except asyncio.TimeoutError:
+                pass

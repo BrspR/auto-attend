@@ -1,38 +1,73 @@
+"""
+Nima (lms.aut.ac.ir) automation — an Angular/Meteor app with its own meeting room
+(not BigBlueButton).
+
+The panel page lists today's sessions in <app-users-panel-ongoing-meetings>. A row has a
+<button name="join"> while the session is "not started" or "in progress" (وضعیت column).
+The button opens /room/<id> in a new tab, which ends up in one of three states:
+
+  in the room           <attendee-panel> is rendered
+  /room/warn/<id>       this account is already in the room from another device
+  /room/forbidden       refused
+"""
 import asyncio
-import json
 import logging
+import re
 import time
-from pathlib import Path
+from datetime import datetime
+from urllib.parse import urlparse
+
 from playwright.async_api import async_playwright, Playwright, Browser, BrowserContext, Page
 
 import bbb
+import config
+from lms_main import (
+    CHROMIUM_ARGS, MAX_QUICK_FAILS, QUICK_FAIL_SECS, REJOIN_WAIT_SECS,
+    _BAD_CREDENTIALS, _REFUSED, _norm, login_refused, relaunch_if_dead,
+)
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://lms.aut.ac.ir"
-CACHE_FILE = Path(__file__).parent / "cache" / "class_urls.json"
+PANEL_URL = f"{BASE_URL}/users-panel/announcements-list"
+CAS_HOST = "accounts.aut.ac.ir"
+
+_MEETINGS = "app-users-panel-ongoing-meetings"
+_SSO_BUTTON = "a:has-text('سامانه یکپارچه'), button:has-text('سامانه یکپارچه')"
+_IN_ROOM = "attendee-panel"
+_NOT_STARTED = "شروع نشده"
+# A class and its TA session / lab differ only by these leading words.
+_VARIANTS = ("تدریس یار", "آزمایشگاه", "کارگاه")
+
+# username -> cookies + localStorage of a logged-in session (memory only).
+_SESSIONS: dict[str, dict] = {}
 
 
-def _norm(s: str) -> str:
-    """Unify Arabic/Persian yeh (ي→ی) & kaf (ك→ک), turn ZWNJ into a space,
-    collapse whitespace — so keyword matching survives the LMS's mixed encoding."""
-    if not s:
-        return ""
-    s = s.replace("ي", "ی").replace("ك", "ک")
-    for z in ("‌", "‍", "‎", "‏"):  # ZWNJ/ZWJ + bidi marks
-        s = s.replace(z, " ")
-    return " ".join(s.split())
+def match_row(rows: list[str], keywords: list[str]) -> int | None:
+    """Index of the row that belongs to this class, or None. Rows look like
+    '<title> - گروه 02 - <teacher>'. A row that starts with a keyword wins; a keyword
+    elsewhere in the row counts only if the row isn't the TA/lab variant of the class
+    ('نام درس' must not pick 'تدریس یار نام درس')."""
+    rows = [_norm(r) for r in rows]
+    kws = sorted((k for k in map(_norm, keywords) if k), key=len, reverse=True)
+    for kw in kws:
+        for i, row in enumerate(rows):
+            if row.startswith(kw):
+                return i
+    for kw in kws:
+        for i, row in enumerate(rows):
+            if kw in row and not row.startswith(_VARIANTS):
+                return i
+    return None
 
 
-def _load_cache() -> dict:
-    if CACHE_FILE.exists():
-        return json.loads(CACHE_FILE.read_text())
-    return {}
-
-
-def _save_cache(cache: dict):
-    CACHE_FILE.parent.mkdir(exist_ok=True)
-    CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False, indent=2))
+def _end_ts(hours: str) -> float | None:
+    """'10:00 - 12:00' (maybe in Persian digits) -> timestamp of today's 12:00."""
+    m = re.search(r"\d+:\d+\s*-\s*(\d+):(\d+)", hours.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")))
+    if not m:
+        return None
+    now = datetime.now(tz=config.TIMEZONE)
+    return now.replace(hour=int(m[1]) % 24, minute=int(m[2]), second=0, microsecond=0).timestamp()
 
 
 class LMSNima:
@@ -42,18 +77,23 @@ class LMSNima:
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self.timeout_scale = 1.0  # bumped by the scheduler on each failed retry
+        self.bad_credentials = False
+        # classes whose room already had this account in it, from another device
+        self.present_elsewhere: set[str] = set()
+        # class -> (context, room tab, class end) of a room attend_class already entered
+        self._joined: dict[str, tuple[BrowserContext, Page, float | None]] = {}
 
     def _t(self, ms: int) -> int:
         """Scale a timeout (ms) by the current retry multiplier."""
         return int(ms * self.timeout_scale)
 
     async def start(self):
-        from lms_main import CHROMIUM_ARGS
         self._pw = await async_playwright().start()
         self._browser = await self._pw.chromium.launch(headless=True, args=CHROMIUM_ARGS)
         logger.info("Nima browser started")
 
     async def stop(self):
+        self._joined.clear()
         if self._browser:
             await self._browser.close()
         if self._pw:
@@ -61,309 +101,178 @@ class LMSNima:
         logger.info("Nima browser stopped")
 
     async def _new_page(self) -> tuple[BrowserContext, Page]:
-        ctx = await self._browser.new_context(locale="fa-IR")
-        page = await ctx.new_page()
-        # Optimize memory/CPU by blocking images, fonts, and media
+        await relaunch_if_dead(self)
+        ctx = await self._browser.new_context(
+            locale="fa-IR", storage_state=_SESSIONS.get(self.username))
+
+        # Optimize memory/CPU by blocking images, fonts, and media. On the context, so
+        # the room's new tab is covered too.
         async def block_assets(route):
             if route.request.resource_type in ("image", "font", "media"):
                 await route.abort()
             else:
                 await route.continue_()
-        await page.route("**/*", block_assets)
+        await ctx.route("**/*", block_assets)
 
         # Scaled defaults so even calls without an explicit timeout grow on retries
-        page.set_default_timeout(self._t(30000))
-        page.set_default_navigation_timeout(self._t(40000))
-        return ctx, page
+        ctx.set_default_timeout(self._t(30000))
+        ctx.set_default_navigation_timeout(self._t(40000))
+        return ctx, await ctx.new_page()
 
-    async def _looks_authenticated(self, page: Page) -> bool:
-        """
-        Nima is a single-page app. When NOT logged in, /users-panel/* loads an
-        empty shell (URL still contains 'users-panel') and then redirects to
-        /login. So a URL substring is a false positive — we must check for
-        authenticated-only CONTENT. The announcements panel renders the heading
-        'اعلانات' and the schedule-table header 'وضعیت' only when logged in.
-        """
-        url = page.url.lower()
-        if "/login" in url or "courses.aut.ac.ir" in url or "accounts.aut.ac.ir" in url:
-            return False
-        # The SPA may take a few seconds to render; poll the body text for an
-        # authenticated-only marker. 'خروج' (logout) and 'اعلانات' (announcements)
-        # only appear once logged in.
-        markers = ("اعلانات", "خروج", "جلسات", "وضعیت")
-        for _ in range(10):
-            if "/login" in page.url.lower():
-                return False
-            try:
-                text = await page.locator("body").inner_text()
-            except Exception:
-                text = ""
-            if any(m in text for m in markers):
-                return True
-            await page.wait_for_timeout(1000)
-        return False
+    # ---- login ----
+    async def _open_panel(self, page: Page) -> bool:
+        """Open the panel. True once the sessions table is rendered, False if the app
+        sent us to the login page instead."""
+        await page.goto(PANEL_URL, wait_until="domcontentloaded", timeout=self._t(30000))
+        table = page.locator(f"{_MEETINGS} p-table").first
+        await table.or_(page.locator(_SSO_BUTTON).first).first.wait_for(timeout=self._t(30000))
+        return await table.count() > 0
 
     async def _login_page(self, page: Page) -> bool:
-        logger.info("Navigating to Nima LMS...")
-        await page.goto(
-            f"{BASE_URL}/users-panel/announcements-list",
-            wait_until="domcontentloaded", timeout=self._t(30000),
-        )
-        await page.wait_for_timeout(self._t(3000))  # let the SPA settle / redirect
-        logger.info(f"Nima landed on: {page.url}")
-
-        if await self._looks_authenticated(page):
-            logger.info("Nima: already logged in")
-            return True
-
-        # Real login: /login redirects to the Moodle login page on courses.aut.ac.ir
-        # which carries the 'ورود با سامانه یکپارچه' (unified SSO) button.
-        logger.info("Nima: not authenticated — logging in via /login → SSO")
+        """One login attempt. Leaves `page` on the panel when it returns True."""
+        self.bad_credentials = False
         try:
-            await page.goto(f"{BASE_URL}/login", wait_until="domcontentloaded", timeout=self._t(30000))
-            await page.wait_for_timeout(self._t(2000))
+            if await self._open_panel(page):
+                logger.info("Nima: already logged in")
+                return True
 
-            sso_btn = page.locator(
-                "a:has-text('ورود با سامانه یکپارچه'), "
-                "button:has-text('ورود با سامانه یکپارچه'), "
-                "a:has-text('سامانه یکپارچه')"
-            )
-            await sso_btn.first.wait_for(timeout=self._t(20000))
-            logger.info(f"Nima SSO button found on: {page.url}")
-            await sso_btn.first.click(no_wait_after=True)
-            
-            import re
-            await page.wait_for_url(re.compile(r".*(cas/login|users-panel).*"), timeout=self._t(45000))
+            logger.info("Nima: logging in via SSO")
+            await page.locator(_SSO_BUTTON).first.click(no_wait_after=True)
+            token_js = f"location.origin === '{BASE_URL}' && !!localStorage.getItem('Meteor.loginToken')"
 
-            # CAS may prompt for credentials, or skip straight back if already SSO'd
-            if "cas/login" in page.url:
-                logger.info(f"Nima CAS login form at: {page.url}")
-                await page.wait_for_selector("input[type='password']", timeout=self._t(30000))
-                user_input = page.locator(
-                    "input[type='text'], input[name*='user'], input[id*='user']"
-                ).first
-                await user_input.fill(self.username)
-                await page.locator("input[type='password']").first.fill(self.password)
-                await page.locator("button[type='submit'], input[type='submit']").first.click(no_wait_after=True)
-                
-                # Wait for either users-panel (success) or cas/login (failure)
-                await page.wait_for_url(re.compile(r".*(users-panel|cas/login).*"), timeout=self._t(50000))
-                await page.wait_for_timeout(self._t(2000))
+            # Wait for the CAS form, or straight for the token if CAS already knows us.
+            give_up = time.time() + self._t(45000) / 1000
+            submitted = False
+            while time.time() < give_up:
+                await page.wait_for_timeout(1000)
+                try:
+                    if urlparse(page.url).hostname == CAS_HOST:
+                        if not submitted:
+                            await page.locator("input[name='username']").first.fill(self.username)
+                            await page.locator("input[type='password']").first.fill(self.password)
+                            await page.locator("button[type='submit'], input[type='submit']").first.click(no_wait_after=True)
+                            submitted = True
+                        elif _BAD_CREDENTIALS in _norm(await page.locator("body").inner_text(timeout=2000)):
+                            self.bad_credentials = True
+                            logger.error("Nima login FAILED — CAS rejected the username/password")
+                            return False
+                    # Don't touch the page before the token exists: navigating earlier
+                    # aborts the OAuth callback (that was the old "login FAILED" bug).
+                    elif await page.evaluate(token_js):
+                        break
+                except Exception:
+                    continue  # mid-redirect
+            else:
+                logger.error(f"Nima login FAILED — stuck on {urlparse(page.url).hostname}")
+                if submitted and urlparse(page.url).hostname == CAS_HOST and login_refused(self.username):
+                    self.bad_credentials = True
+                return False
+
+            await page.wait_for_timeout(2000)
+            if await self._open_panel(page):
+                _SESSIONS[self.username] = await page.context.storage_state()
+                _REFUSED.pop(self.username, None)
+                logger.info("Nima login successful")
+                return True
         except Exception as e:
             logger.error(f"Nima login error: {e}")
             return False
-
-        # Re-verify by content, never by URL substring
-        await page.goto(
-            f"{BASE_URL}/users-panel/announcements-list",
-            wait_until="domcontentloaded", timeout=self._t(30000),
-        )
-        await page.wait_for_timeout(self._t(3000))
-        if await self._looks_authenticated(page):
-            logger.info(f"Nima login successful — URL: {page.url}")
-            return True
-
-        logger.error(f"Nima login FAILED — URL: {page.url}")
+        logger.error("Nima login FAILED — panel did not open")
         return False
 
-    async def discover_all_urls(self, classes: list[dict]) -> dict[str, str]:
-        """
-        Login once, scan Nima panel pages for course links, match by keywords.
-        Nima uses a different structure than Fararoom — we scan multiple panel
-        pages to find course-specific URLs and save them to cache.
-        """
-        found: dict[str, str] = {}
+    # ---- sessions ----
+    async def _started_sessions(self, page: Page) -> list[tuple]:
+        """[(course name, join button, class end)] of the sessions that have started.
+        `page` must be on the panel. Rows arrive a moment after the table itself."""
+        rows = page.locator(f"{_MEETINGS} tr:has(button[name='join'])")
+        try:
+            await rows.first.wait_for(timeout=self._t(6000))
+        except Exception:
+            return []
+        await page.wait_for_timeout(1000)
+        out = []
+        for i in range(await rows.count()):
+            # columns: button | course | date | hours | real start | real end | status
+            cells = [_norm(t) for t in await rows.nth(i).locator("td").all_inner_texts()]
+            if len(cells) >= 4 and cells[-1] != _NOT_STARTED:
+                out.append((cells[1], rows.nth(i).locator("button[name='join']"), _end_ts(cells[3])))
+        return out
+
+    async def find_live(self, names: list[str]) -> dict[str, str]:
+        """{class: session row} for the classes that have a started session, with ONE page
+        load. Two names of the same session (one typed by hand) give it once."""
         ctx, page = await self._new_page()
         try:
             if not await self._login_page(page):
-                logger.error("Cannot discover Nima URLs — login failed")
-                return found
-
-            # Try known panel pages that might list courses
-            candidate_pages = [
-                f"{BASE_URL}/users-panel/lessons-list",
-                f"{BASE_URL}/users-panel/courses-list",
-                f"{BASE_URL}/users-panel/announcements-list",
-                f"{BASE_URL}/users-panel",
-            ]
-
-            all_links: list[dict] = []
-            for panel_url in candidate_pages:
-                try:
-                    await page.goto(panel_url, wait_until="domcontentloaded", timeout=12000)
-                    await page.wait_for_timeout(2000)
-                    links = await page.evaluate("""
-                        () => Array.from(document.querySelectorAll('a[href]')).map(a => ({
-                            text: a.innerText.trim(),
-                            href: a.getAttribute('href') || ''
-                        }))
-                    """)
-                    all_links.extend(links)
-                except Exception:
-                    pass
-
-            remaining = {cls["name"]: cls for cls in classes}
-
-            for link in all_links:
-                if not remaining:
-                    break
-                text = link["text"]
-                href = link["href"]
-                if not href or href.startswith("#") or "javascript" in href:
-                    continue
-
-                # Longest-keyword-wins matching
-                best_name, best_kw_len = None, 0
-                for name, cls in remaining.items():
-                    for kw in cls["keywords"]:
-                        if kw in text and len(kw) > best_kw_len:
-                            best_name, best_kw_len = name, len(kw)
-
-                if best_name is None:
-                    continue
-
-                url = href if href.startswith("http") else f"{BASE_URL}{href}"
-                found[best_name] = url
-                del remaining[best_name]
-                logger.info(f"✓ [Nima] {best_name}: {url}")
-
-            if found:
-                cache = _load_cache()
-                cache.update(found)
-                _save_cache(cache)
-
-            # For Nima, attendance works via the announcements page regardless of
-            # per-class URL — log a note for any still-unfound classes
-            for name in remaining:
-                logger.info(
-                    f"[Nima] {name}: no direct URL found — "
-                    "attendance will use announcements-list (works when session is live)"
-                )
-
-            return found
+                return {}
+            rows = [name for name, _, _ in await self._started_sessions(page)]
+            if rows:
+                logger.info(f"[Nima] {len(rows)} session(s) in progress")
+            found: dict[int, str] = {}
+            for name in names:
+                i = match_row(rows, [name])
+                if i is not None:
+                    found.setdefault(i, name)
+            return {name: rows[i] for i, name in found.items()}
         finally:
             await ctx.close()
 
-    # Match a "join" control: any ورود link/button (the live-session join is
-    # labelled with ورود), or a direct BBB link. We deliberately do NOT fall back
-    # to a bare green button — the green PrimeNG buttons on this page are 'refresh'
-    # icon buttons. The unified-SSO button "ورود با سامانه یکپارچه" only exists on
-    # the unauthenticated Moodle page (not here, post-login), but we still drop any
-    # control whose own label contains 'سامانه' as a safety net.
-    _JOIN_SELECTOR = (
-        "a:has-text('ورود'), button:has-text('ورود'), "
-        "a[href*='bigbluebutton'], a[href*='/join'], a[href*='blue3'], a[href*='blue']"
-    )
-    _ROW_TEXT_JS = (
-        "(node) => {"
-        "  const a = node.closest('tr, li, [class*=card], [class*=row], [class*=item]');"
-        "  return a ? a.innerText : (node.parentElement ? node.parentElement.innerText : '');"
-        "}"
-    )
+    async def discover_all_urls(self, classes: list[dict]) -> dict[str, str]:
+        """Nima has no per-class URL: sessions are found on the panel when they start."""
+        for cls in classes:
+            logger.info(f"[Nima] {cls['name']}: no URL needed — found on the panel when it starts")
+        return {}
 
-    async def _find_join_button(self, page: Page, class_name: str, keywords: list[str]):
-        """
-        Return a locator for this class's ورود control, or None if not live.
-        Scoping is done on NORMALIZED text (Arabic/Persian yeh + ZWNJ) so it
-        survives the LMS's mixed encoding — the same bug that broke Fararoom.
-        """
-        controls = page.locator(self._JOIN_SELECTOR)
-        n = await controls.count()
-        candidates = []  # (locator, normalized enclosing-row text)
-        for i in range(n):
-            el = controls.nth(i)
-            try:
-                own = _norm(await el.inner_text())
-            except Exception:
-                own = ""
-            if "سامانه" in own:  # unified-SSO button, not a class join
-                continue
-            try:
-                row = _norm(await el.evaluate(self._ROW_TEXT_JS))
-            except Exception:
-                row = ""
-            candidates.append((el, row))
-
-        if not candidates:
+    async def _join(self, page: Page, class_name: str, keywords: list[str]) -> tuple | None:
+        """Join this class's session from the panel. Returns (room tab, class end) or None."""
+        self.present_elsewhere.discard(class_name)
+        sessions = await self._started_sessions(page)
+        i = match_row([name for name, _, _ in sessions], keywords or [class_name])
+        if i is None:
+            logger.info(f"[Nima] No started session for '{class_name}'")
             return None
 
-        kws = [_norm(k) for k in keywords]
-        for el, row in candidates:
-            if any(k and k in row for k in kws):
-                logger.info(f"[Nima] Matched ورود control for '{class_name}' by row text")
-                return el
-
-        # No keyword match: only act if exactly one join control is live (one Nima
-        # session per time slot). Refuse to guess when several are present.
-        if len(candidates) == 1:
-            logger.info("[Nima] One ورود control present, no keyword match — using it")
-            return candidates[0][0]
-        logger.warning(f"[Nima] {len(candidates)} ورود controls, none matched '{class_name}' — refusing to guess")
+        _, button, end_ts = sessions[i]
+        async with page.context.expect_page(timeout=self._t(15000)) as opened:
+            await button.click()
+        room = await opened.value
+        give_up = time.time() + self._t(60000) / 1000
+        while time.time() < give_up:
+            path = urlparse(room.url).path
+            if "/room/warn" in path:
+                # Someone (you, on your own device) is already in this class with this
+                # account. Entering here would kick that session out, so we don't.
+                self.present_elsewhere.add(class_name)
+                logger.info(f"[Nima] '{class_name}': already present from another device — leaving it alone")
+                break
+            if "/forbidden" in path:
+                logger.warning(f"[Nima] '{class_name}': room refused us")
+                break
+            if await room.locator(_IN_ROOM).count() > 0:
+                logger.info(f"[Nima] ✓ In the room: '{class_name}'")
+                return room, end_ts
+            await room.wait_for_timeout(1000)
+        else:
+            logger.warning(f"[Nima] '{class_name}': room did not load")
+        await room.close()
         return None
 
-    async def _dump_debug(self, page: Page, class_name: str):
-        """Save HTML + screenshot so a real live session can be inspected later."""
-        try:
-            safe = class_name.replace(" ", "_").replace("/", "_")[:30]
-            html_path = Path(__file__).parent / f"nima_debug_{safe}.html"
-            png_path = Path(__file__).parent / f"nima_debug_{safe}.png"
-            html_path.write_text(await page.content(), encoding="utf-8")
-            await page.screenshot(path=str(png_path), full_page=True)
-            logger.info(f"[Nima] Saved debug dump: {html_path.name} / {png_path.name}")
-        except Exception as e:
-            logger.warning(f"[Nima] debug dump failed: {e}")
-
-    async def _open_session(self, page: Page, class_name: str, keywords: list[str]):
-        """
-        Go to the front page (announcements-list shows جلسات فعلی), find this
-        class's ورود button and click it. Returns the page to stay on (which may
-        be a new tab if ورود opens BBB in a popup), or None if not joinable.
-        """
-        await page.goto(
-            f"{BASE_URL}/users-panel/announcements-list",
-            wait_until="domcontentloaded", timeout=self._t(30000),
-        )
-        await page.wait_for_timeout(self._t(4000))  # let جلسات فعلی render
-
-        btn = await self._find_join_button(page, class_name, keywords)
-        if btn is None:
-            return None
-
-        pages_before = len(page.context.pages)
-        await btn.click()
-        await page.wait_for_timeout(self._t(3000))
-
-        if len(page.context.pages) > pages_before:
-            new_page = page.context.pages[-1]
-            try:
-                await new_page.wait_for_load_state("domcontentloaded", timeout=self._t(20000))
-            except Exception:
-                pass
-            logger.info(f"[Nima] ✓ '{class_name}' opened in new tab — URL: {new_page.url}")
-            return new_page
-
-        logger.info(f"[Nima] ✓ '{class_name}' ورود clicked — URL: {page.url}")
-        return page
-
     async def attend_class(self, class_name: str, keywords: list[str]) -> bool:
-        """Log in, open the front page, click this class's green ورود button."""
-        logger.info(f"[Nima] Attending '{class_name}'")
-        ctx, page = await self._new_page()
+        """Join the class and stay in it (attend_and_hold takes over the open room).
+        True only when we are really inside the room."""
+        ctx = None
         try:
-            if not await self._login_page(page):
-                return False
-
-            session_page = await self._open_session(page, class_name, keywords)
-            if session_page is None:
-                logger.warning(f"[Nima] No live ورود button for '{class_name}' — session not started yet")
-                await self._dump_debug(page, class_name)
-                return False
-            return True
+            ctx, page = await self._new_page()
+            if await self._login_page(page):
+                joined = await self._join(page, class_name, keywords)
+                if joined:
+                    self._joined[class_name] = (ctx, *joined)
+                    return True
         except Exception as e:
             logger.error(f"[Nima] Error: {e}")
-            return False
-        finally:
+        if ctx:
             await ctx.close()
+        return False
 
     async def attend_and_hold(
         self,
@@ -372,18 +281,42 @@ class LMSNima:
         hold_until_ts: float,
         keepalive_interval: int = 600,
         chat_id: str = None,
-    ):
-        ctx, page = await self._new_page()
-        try:
-            if not await self._login_page(page):
-                return
-
-            # Re-join and stay on the resulting page (BBB tab if it popped one,
-            # otherwise the front page) to keep the session alive.
-            session_page = await self._open_session(page, class_name, keywords)
-            hold_page = session_page or page
-
-            # Stay in the room: keepalive + auto-answer polls + خسته نباشید near end
-            await bbb.hold_with_presence(hold_page, class_name, hold_until_ts, chat_id=chat_id)
-        finally:
-            await ctx.close()
+    ) -> str:
+        """Stay in the room until the session ends (at most until hold_until_ts), going
+        back in if we get dropped. Returns "done", "ended" or "error"."""
+        progress: dict = {}
+        quick_fails = 0
+        while True:
+            if class_name not in self._joined:
+                for attempt in range(6):   # try to get (back) in for ~3 minutes
+                    if attempt or quick_fails:
+                        await asyncio.sleep(REJOIN_WAIT_SECS if attempt or quick_fails > 1 else 2)
+                    if time.time() >= hold_until_ts:
+                        return "done"
+                    if await self.attend_class(class_name, keywords):
+                        break
+                    if self.bad_credentials:
+                        return "error"
+                else:
+                    logger.info(f"[Nima] '{class_name}' is over — leaving")
+                    return "ended"
+            ctx, room, end_ts = self._joined.pop(class_name)
+            entered = time.time()
+            try:
+                reason = await bbb.hold_with_presence(room, class_name, hold_until_ts, chat_id=chat_id,
+                                                      class_end_ts=end_ts, progress=progress)
+                if reason == "done":
+                    return reason
+                # This page appears when the teacher ends the class, or when the same
+                # account joins from another device. Either way we must not re-enter.
+                if not room.is_closed() and await room.locator("app-conflict-page").count() > 0:
+                    logger.info(f"[Nima] '{class_name}': ended, or taken over by another device")
+                    return "ended"
+            except Exception as e:
+                logger.warning(f"[Nima] '{class_name}': room error: {e}")
+            finally:
+                await ctx.close()
+            quick_fails = quick_fails + 1 if time.time() - entered < QUICK_FAIL_SECS else 1
+            if quick_fails >= MAX_QUICK_FAILS:
+                logger.warning(f"[Nima] '{class_name}': the room keeps failing — leaving it for now")
+                return "error"

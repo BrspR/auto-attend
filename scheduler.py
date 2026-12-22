@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytz
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -23,45 +23,33 @@ logger = logging.getLogger(__name__)
 _DAY_MAP = {0: "mon", 1: "tue", 2: "wed", 3: "thu", 4: "fri", 5: "sat", 6: "sun"}
 
 
-async def _attempt(lms_main: LMSMain, lms_nima: LMSNima, cls: dict, hold_until_ts: float,
-                   timeout_scale: float = 1.0) -> bool:
-    name = cls["name"]
-    lms_type = cls["lms"]
-    lms = lms_nima if lms_type == "nima" else lms_main
-
-    # Slower network on later attempts → give the browser more time.
-    lms.timeout_scale = timeout_scale
-    success = await lms.attend_class(name, cls["keywords"])
-
-    if success:
-        now_hm = datetime.now(tz=TIMEZONE).strftime("%H:%M")
-        state.set_status(name, "attended", now_hm)
-        logger.info(f"[{name}] Attendance confirmed — holding until {datetime.fromtimestamp(hold_until_ts, tz=TIMEZONE).strftime('%H:%M')}")
-        asyncio.create_task(notify.send_async(f"✅ حاضری ثبت شد: {name} ({now_hm})"))
-        if lms_type == "nima":
-            asyncio.create_task(lms_nima.attend_and_hold(name, cls["keywords"], hold_until_ts))
-        else:
-            asyncio.create_task(lms_main.attend_and_hold(name, cls["keywords"], None, hold_until_ts))
-
-    return success
+async def _attempt(lms_main: LMSMain, lms_nima: LMSNima, cls: dict, timeout_scale: float = 1.0):
+    """Look for the class on both systems and join it. Returns the one it was on, or None."""
+    # Teachers use both systems, so "lms" only says which one to look at first.
+    order = [lms_nima, lms_main] if cls["lms"] == "nima" else [lms_main, lms_nima]
+    for lms in order:
+        # Slower network on later attempts → give the browser more time.
+        lms.timeout_scale = timeout_scale
+        if await lms.attend_class(cls["name"], cls["keywords"]):
+            return lms
+        if lms.bad_credentials:
+            break
+    return None
 
 
 async def attend_job(lms_main: LMSMain, lms_nima: LMSNima, cls: dict,
                      initial_wait_minutes: int = FIRST_TRY_MINUTES):
     """
     Attend a class: wait initial_wait_minutes, then retry every RETRY_INTERVAL_MINUTES
-    until it succeeds or the class ends. Each failed attempt grows the page
-    timeouts by TIMEOUT_GROWTH (capped at MAX_TIMEOUT_SCALE) to ride out slow network.
+    until we are in, and stay until the session really ends (MAX_STAY_MINUTES is only a
+    safety limit). If the room closes before the scheduled end, keep looking for it: the
+    teacher may open it again. Each failed attempt grows the page timeouts by
+    TIMEOUT_GROWTH (capped at MAX_TIMEOUT_SCALE) to ride out slow network.
     """
     name = cls["name"]
     now = datetime.now(tz=TIMEZONE)
-
-    # Parse class end time to compute hold_until and the retry deadline
     end_h, end_m = map(int, cls["end"].split(":"))
     class_end = now.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
-    max_hold_until = now + timedelta(minutes=MAX_STAY_MINUTES + FIRST_TRY_MINUTES + 1)
-    hold_until = min(class_end, max_hold_until)
-    hold_until_ts = hold_until.timestamp()
 
     state.set_status(name, "pending")
     if initial_wait_minutes > 0:
@@ -72,21 +60,54 @@ async def attend_job(lms_main: LMSMain, lms_nima: LMSNima, cls: dict,
 
     attempt = 0
     scale = 1.0
+    attended = False
     while True:
         attempt += 1
         logger.info(f"[{name}] Attempt #{attempt} (timeout x{scale:.2f})...")
-        if await _attempt(lms_main, lms_nima, cls, hold_until_ts, timeout_scale=scale):
+        lms = await _attempt(lms_main, lms_nima, cls, timeout_scale=scale)
+        if lms:
+            if not attended:
+                attended = True
+                now_hm = datetime.now(tz=TIMEZONE).strftime("%H:%M")
+                state.set_status(name, "attended", now_hm)
+                logger.info(f"[{name}] In the class — staying until it ends")
+                asyncio.create_task(notify.send_async(f"✅ حاضری ثبت شد: {name} ({now_hm})"))
+            hold_until = time.time() + MAX_STAY_MINUTES * 60
+            try:
+                if lms is lms_nima:
+                    reason = await lms_nima.attend_and_hold(name, cls["keywords"], hold_until)
+                else:
+                    reason = await lms_main.attend_and_hold(name, cls["keywords"], None, hold_until)
+            except Exception as e:
+                reason = "error"
+                logger.warning(f"[{name}] hold error: {e}")
+            logger.info(f"[{name}] Left the room: {reason}")
+            if reason == "kicked":
+                return
+            scale = 1.0
+
+        if lms_main.bad_credentials or lms_nima.bad_credentials:
+            if not attended:
+                state.set_status(name, "failed", "login")
+            logger.error(f"[{name}] Username/password rejected — not retrying (could lock the account)")
+            asyncio.create_task(notify.send_async("❌ دانشگاه یوزر/رمز رو قبول نکرد — .env رو چک کن"))
             return
 
         if datetime.now(tz=TIMEZONE) >= class_end:
+            if attended:
+                return
+            if name in lms_nima.present_elsewhere:
+                state.set_status(name, "attended", "خودت")
+                logger.info(f"[{name}] You were in this class yourself — nothing to do")
+                return
             state.set_status(name, "failed", f"{attempt} tries")
             logger.warning(f"[{name}] Class ended — gave up after {attempt} failed attempt(s)")
             asyncio.create_task(notify.send_async(f"❌ حاضری ثبت نشد: {name} — بعد از {attempt} تلاش (استاد جلسه رو شروع نکرد؟)"))
             return
 
-        scale = min(scale * TIMEOUT_GROWTH, MAX_TIMEOUT_SCALE)
-        logger.info(f"[{name}] Attempt #{attempt} failed — retrying in {RETRY_INTERVAL_MINUTES} min "
-                    f"(next timeout x{scale:.2f})")
+        if not lms:
+            scale = min(scale * TIMEOUT_GROWTH, MAX_TIMEOUT_SCALE)
+        logger.info(f"[{name}] Next look in {RETRY_INTERVAL_MINUTES} min (timeout x{scale:.2f})")
         await asyncio.sleep(RETRY_INTERVAL_MINUTES * 60)
 
 

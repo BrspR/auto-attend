@@ -37,6 +37,10 @@ def bind_chat(chat_id):
     _chat_ctx.set(str(chat_id) if chat_id is not None else None)
 
 
+def bound_chat() -> str | None:
+    return _chat_ctx.get()
+
+
 def _token() -> str:
     return os.getenv("BALE_BOT_TOKEN", "").strip()
 

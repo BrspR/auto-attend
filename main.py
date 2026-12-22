@@ -10,6 +10,9 @@ Usage:
     python main.py --discover    # discover and cache all class URLs
     python main.py --dry-run     # show what would run today, no clicking
     python main.py --show-tokens # list invite tokens from .env and their status
+
+    --no-poll / --poll       do not answer / answer polls in class
+    --no-khaste / --khaste   do not say / say خسته نباشید
 """
 
 import argparse
@@ -87,7 +90,7 @@ async def cmd_discover(username: str, password: str):
     from lms_nima import LMSNima
     from config import CLASSES
 
-    main_classes = [cls for cls in CLASSES if cls["lms"] == "main"]
+    main_classes = CLASSES   # any class may be held on Fararoom, whatever its "lms" says
     nima_classes = [cls for cls in CLASSES if cls["lms"] == "nima"]
 
     lms = LMSMain(username, password)
@@ -95,20 +98,16 @@ async def cmd_discover(username: str, password: str):
     logger.info("=== Discovering Fararoom class URLs ===")
     main_found = await lms.discover_all_urls(main_classes)
     logger.info(f"Fararoom: {len(main_found)}/{len(main_classes)} URLs found")
+    lessons = await lms.list_all_lessons()
     await lms.stop()
 
     nima = LMSNima(username, password)
-    await nima.start()
-    logger.info("\n=== Discovering Nima class URLs ===")
-    nima_found = await nima.discover_all_urls(nima_classes)
-    logger.info(f"Nima: noted {len(nima_found)}/{len(nima_classes)} classes")
-    await nima.stop()
+    logger.info("\n=== Nima classes ===")
+    await nima.discover_all_urls(nima_classes)
 
-    total = len(main_found) + len(nima_found)
-    total_classes = len(main_classes) + len(nima_classes)
-    logger.info(f"\nTotal: {total}/{total_classes} classes ready")
-    if total < total_classes:
-        logger.info("For missing Fararoom classes, add URLs manually to cache/class_urls.json")
+    logger.info("\n=== This term's classes (for config.py) ===")
+    for l in lessons:
+        logger.info(f"  {l['name']}  days={l['days']}  {l['start']}–{l['end']}")
 
 
 def cmd_notify_test():
@@ -134,6 +133,8 @@ BOT_COMMANDS = [
     {"command": "today", "description": "کلاس‌های امروز"},
     {"command": "classes", "description": "کلاس‌های انتخابی"},
     {"command": "log", "description": "آخرین لاگ‌ها"},
+    {"command": "poll", "description": "روشن/خاموش‌کردن جواب به نظرسنجی"},
+    {"command": "khaste", "description": "روشن/خاموش‌کردن «خسته نباشید»"},
     {"command": "help", "description": "نمایش دستورها"},
 ]
 BOT_DESCRIPTION = (
@@ -197,6 +198,24 @@ def cmd_dry_run():
         )
 
 
+def apply_switches(args, serve: bool):
+    """Start flags. Single-user: sets the switch; Bale can still change it later.
+    --serve: only the default, so a restart never undoes what a user chose in Bale."""
+    import switches
+    for name in switches.NAMES:
+        on = getattr(args, name)
+        if on is None:
+            continue
+        if serve:
+            switches.defaults[name] = on
+        else:
+            switches.set_on(name, on)
+    if serve:
+        logger.info(f"Defaults for users who have not chosen in Bale: {switches.defaults}")
+    else:
+        logger.info("In class: " + ", ".join(f"{n}={'on' if switches.is_on(n) else 'off'}" for n in switches.NAMES))
+
+
 def _show_token_status():
     import users
     invites = users._load_invites()
@@ -213,6 +232,8 @@ async def main():
     parser.add_argument("--bot-setup", action="store_true", help="Set the bot's command menu + description on Bale")
     parser.add_argument("--show-tokens", action="store_true", help="Show hardcoded invite tokens and their status")
     parser.add_argument("--serve", action="store_true", help="Multi-user mode: token-gated, one worker per user")
+    parser.add_argument("--poll", action=argparse.BooleanOptionalAction, help="Answer polls in class (default: on)")
+    parser.add_argument("--khaste", action=argparse.BooleanOptionalAction, help="Say خسته نباشید in class (default: on)")
     args = parser.parse_args()
 
     if args.dry_run:
@@ -236,6 +257,7 @@ async def main():
         logger.info("AUT Auto-Attendance — MULTI-USER mode (token-gated)")
         logger.info("=" * 60)
         _show_token_status()
+        apply_switches(args, serve=True)
         from supervisor import run_supervisor
         await run_supervisor()
         return
@@ -254,6 +276,7 @@ async def main():
     logger.info("=" * 60)
     logger.info("AUT Auto-Attendance Starting (single-user)")
     logger.info("=" * 60)
+    apply_switches(args, serve=False)
     from scheduler import run_scheduler
     await run_scheduler(username, password)
 

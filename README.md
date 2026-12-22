@@ -4,9 +4,9 @@ Automatically logs into AUT's LMS, finds your live class session, clicks the att
 
 **How it works:**
 - Fires at each class's scheduled start time
-- Waits **T+5 min**, then logs in and clicks `ورود`
+- Waits **T+5 min**, then logs in, looks for the running session on **both** Fararoom and Nima, and joins it
 - If it fails (session not live yet, slow network, login hiccup) it **retries every minute** until it works or the class ends — and each retry waits **1.5× longer** for pages to load (capped at 4×), so a slow/unstable connection eventually gets through
-- Once in, it **stays in the room** (Listen-only) until the class ends (up to 2h), **auto-answers attendance polls** (نظرسنجی → first option, after a short human-like delay), and posts a plain **«خسته نباشید»** in the chat ~2 min before the end
+- Once in, it **stays in the room** (Listen-only) until the class really ends (even if it runs over), goes back in if it gets dropped, **auto-answers attendance polls** (نظرسنجی → first option, after a short human-like delay), and posts a plain **«خسته نباشید»** in the chat ~2 min before the end
 - Optional: **push notifications** (Bale) when a class is attended or missed
 
 ---
@@ -89,6 +89,25 @@ Leave `BALE_BOT_TOKEN` blank and notifications are simply skipped (no errors).
 - `/status` — is it running + your next class
 - `/today` — today's classes and which are done
 - `/log` — the last few log lines
+- `/poll` and `/khaste` — see [Switches](#switches-polls-and-خسته-نباشید)
+
+---
+
+## Switches: polls and «خسته نباشید»
+
+Both are on by default. Turn either one off (or back on) in two ways:
+
+| | From Bale, any time | When starting |
+|---|---|---|
+| Answer polls | `/poll off`, `/poll on` | `python main.py --no-poll`, `--poll` |
+| Say «خسته نباشید» | `/khaste off`, `/khaste on` | `python main.py --no-khaste`, `--khaste` |
+
+- `/poll` or `/khaste` alone flips the switch. The bot answers with the new state.
+- A change from Bale also works in the middle of a class, and is remembered after a restart.
+- Single-user mode: a start flag sets the switch again at every start. Bale commands need
+  `BALE_CHAT_ID` in `.env`, so the bot knows it is you.
+- `--serve`: each user has their own switches. Start flags only apply to users who have not
+  chosen in Bale.
 
 ---
 
@@ -116,7 +135,8 @@ CLASSES = [
 | فراروم (Fararoom) | `lmshome.aut.ac.ir` | `"main"` |
 | نیما (Nima) | `lms.aut.ac.ir` | `"nima"` |
 
-Almost all classes use `"main"`. Use `"nima"` only for classes hosted on `lms.aut.ac.ir`.
+Teachers switch between the two, so both are always checked; `lms` only says which one
+to look at first. If in doubt use `"main"`.
 
 ---
 
@@ -140,14 +160,9 @@ python main.py --test-login
 python main.py --discover
 ```
 
-This logs in and finds the session URL for each Fararoom class, saving to `cache/class_urls.json`. Nima classes use the announcements page automatically — no URL needed.
-
-If a Fararoom class isn't found automatically, add it manually to `cache/class_urls.json`:
-```json
-{
-  "نام درس": "https://lmshome.aut.ac.ir/panel/myLesson/COURSE_ID/GROUP/TERM"
-}
-```
+This logs in, matches your `config.py` classes to this term's class list, saves their URLs
+to `cache/class_urls.json`, and prints every class of the term with its days and times.
+Nima classes need no URL. A class marked `✗` isn't in this term's list: fix its `keywords`.
 
 ---
 
@@ -204,7 +219,7 @@ already-running bot, ask its operator.
 A friend activates by DMing the bot:  `/start <token>` → it asks for their LMS
 username, then password (the password message is deleted after it's checked), logs
 in to verify, and starts taking their attendance automatically — no schedule needed.
-Their commands: `/status`, `/stop`, `/start` (resume).
+Their commands: `/status`, `/stop`, `/start` (resume), `/poll`, `/khaste`.
 
 **Storage & honesty:** passwords are encrypted at rest (`users.json` + a `600`
 `.users_key`, both gitignored). The key sits on the same box, so this protects a
@@ -212,9 +227,8 @@ leaked file, **not** a full server compromise. You are the custodian of everyone
 LMS login — only invite people who understand that, and note that many accounts
 logging in from one server IP is detectable by the university.
 
-> Status: the per-user live-session detection and the in-room BBB actions are
-> **pending verification on a real live class** — the `bbb_debug_*` dumps capture
-> the real page the first time, to confirm selectors.
+**New semester:** when none of a user's saved classes belong to the current term, the bot
+replaces them with this term's classes and sends the user the new list (`/setup` changes it).
 
 ---
 
@@ -304,9 +318,31 @@ taskkill /F /IM python.exe     # Windows
 
 ## New semester checklist
 
-1. Delete `cache/class_urls.json`
-2. Update times/days in `config.py` if your schedule changed
-3. Run `python main.py --discover` again
+Single-user mode only (`--serve` switches by itself):
+
+1. Run `python main.py --discover` — it prints the new term's classes
+2. Update `config.py` to match, then run `--discover` again
+
+---
+
+## How it talks to the sites
+
+| | Fararoom (`lmshome.aut.ac.ir`) | Nima (`lms.aut.ac.ir`) |
+|---|---|---|
+| Login | `GET /api/v1/auth/sso/login/?provider=cas` → university CAS | SSO button → university CAS |
+| Is it live? | `GET /api/v1/meetings/?offering=…`, then `/meetings/<id>/live-status/` | row with a `ورود` button in the sessions table |
+| Join | `POST /api/v1/meetings/<id>/join/` → BigBlueButton URL | the button opens `/room/<id>` |
+
+- A rejected password is tried **once**, never in a loop, so the account can't get locked.
+- If you are already in a Nima class on your own device, the bot stays out: joining would
+  disconnect you.
+- Polls that need a typed answer are not answered; you get a message instead.
+
+## Tests
+
+```bash
+python -m unittest discover tests    # local fake sites, no account needed (~1 min)
+```
 
 ---
 
@@ -319,7 +355,11 @@ auto-attend/
 ├── config.example.py   # template to copy from
 ├── lms_main.py         # Fararoom automation (lmshome.aut.ac.ir)
 ├── lms_nima.py         # Nima automation (lms.aut.ac.ir)
+├── switches.py         # on/off switches: polls, خسته نباشید
+├── bbb.py              # staying in the room: audio, polls, chat, end detection
 ├── scheduler.py        # timing and job scheduling
+├── worker.py, supervisor.py, commands.py, users.py, notify.py, state.py   # --serve mode
+├── tests/              # offline end-to-end tests
 ├── run.bat             # Windows one-click launcher
 ├── requirements.txt
 ├── .env                # your credentials (gitignored — private)
