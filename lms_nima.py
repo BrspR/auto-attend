@@ -39,8 +39,8 @@ _NOT_STARTED = "شروع نشده"
 # A class and its TA session / lab differ only by these leading words.
 _VARIANTS = ("تدریس یار", "آزمایشگاه", "کارگاه")
 
-# username -> cookies + localStorage of a logged-in session (memory only).
-_SESSIONS: dict[str, dict] = {}
+# (username, password) -> cookies + localStorage of a logged-in session (memory only).
+_SESSIONS: dict[tuple, dict] = {}
 
 
 def match_row(rows: list[str], keywords: list[str]) -> int | None:
@@ -74,6 +74,9 @@ class LMSNima:
     def __init__(self, username: str, password: str):
         self.username = username
         self.password = password
+        # Cache key. The password is part of it, so a cached session can never let in
+        # someone who only knows the username.
+        self._account = (username, password)
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self.timeout_scale = 1.0  # bumped by the scheduler on each failed retry
@@ -103,7 +106,7 @@ class LMSNima:
     async def _new_page(self) -> tuple[BrowserContext, Page]:
         await relaunch_if_dead(self)
         ctx = await self._browser.new_context(
-            locale="fa-IR", storage_state=_SESSIONS.get(self.username))
+            locale="fa-IR", storage_state=_SESSIONS.get(self._account))
 
         # Optimize memory/CPU by blocking images, fonts, and media. On the context, so
         # the room's new tab is covered too.
@@ -164,14 +167,14 @@ class LMSNima:
                     continue  # mid-redirect
             else:
                 logger.error(f"Nima login FAILED — stuck on {urlparse(page.url).hostname}")
-                if submitted and urlparse(page.url).hostname == CAS_HOST and login_refused(self.username):
+                if submitted and urlparse(page.url).hostname == CAS_HOST and login_refused(self._account):
                     self.bad_credentials = True
                 return False
 
             await page.wait_for_timeout(2000)
             if await self._open_panel(page):
-                _SESSIONS[self.username] = await page.context.storage_state()
-                _REFUSED.pop(self.username, None)
+                _SESSIONS[self._account] = await page.context.storage_state()
+                _REFUSED.pop(self._account, None)
                 logger.info("Nima login successful")
                 return True
         except Exception as e:

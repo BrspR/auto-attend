@@ -214,6 +214,15 @@ class Fararoom(Base):
         self.assertTrue(lms.bad_credentials)
         self.assertEqual(self.site.log, ["password"])
 
+    async def test_cached_session_needs_the_password(self):
+        self.site.nima_rows = [[NAME, "در حال برگزاری", 1]]
+        for cls in (lms_main.LMSMain, lms_nima.LMSNima):
+            for password, ok in (("good", True), ("bad", False)):
+                lms = await self.open(cls, password)
+                ctx, page = await lms._new_page()
+                self.assertEqual(await lms._login_page(page), ok, (cls, password))
+                await ctx.close()
+
     async def test_class_list_and_not_started(self):
         lms = await self.open(lms_main.LMSMain)
         lessons = await lms.list_all_lessons()

@@ -49,9 +49,9 @@ CHROMIUM_ARGS = [
     "--js-flags=--max-old-space-size=256",
 ]
 
-# username -> cookies of a logged-in session (memory only, never written to disk).
+# (username, password) -> cookies of a logged-in session (memory only, never on disk).
 # The site's session lasts ~12h, so sweeps reuse it instead of hitting CAS each time.
-_SESSIONS: dict[str, dict] = {}
+_SESSIONS: dict[tuple, dict] = {}
 
 REJOIN_WAIT_SECS = 30   # between the 6 tries to get back into a room that dropped us
 QUICK_FAIL_SECS = 60    # a hold shorter than this means the room itself is broken...
@@ -63,16 +63,16 @@ CLIENT_SECS = 60        # wait this long for the BBB client to load
 # locking the account, so it stops the login loop.
 _BAD_CREDENTIALS = "صحیح نیست"
 
-# username -> logins in a row that CAS answered with its form again and no clear message
+# (username, password) -> logins in a row that CAS answered with its form again and no clear message
 # (locked account, captcha, ...). Shared by both systems: it is the same CAS account.
-_REFUSED: dict[str, int] = {}
+_REFUSED: dict[tuple, int] = {}
 MAX_REFUSED = 3
 
 
-def login_refused(username: str) -> bool:
+def login_refused(account: tuple) -> bool:
     """Count one refused login; True when it is time to stop trying."""
-    _REFUSED[username] = _REFUSED.get(username, 0) + 1
-    return _REFUSED[username] >= MAX_REFUSED
+    _REFUSED[account] = _REFUSED.get(account, 0) + 1
+    return _REFUSED[account] >= MAX_REFUSED
 
 
 async def relaunch_if_dead(lms):
@@ -142,6 +142,9 @@ class LMSMain:
     def __init__(self, username: str, password: str):
         self.username = username
         self.password = password
+        # Cache key. The password is part of it, so a cached session can never let in
+        # someone who only knows the username.
+        self._account = (username, password)
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self.timeout_scale = 1.0  # bumped by the scheduler on each failed retry
@@ -170,7 +173,7 @@ class LMSMain:
     async def _new_page(self) -> tuple[BrowserContext, Page]:
         await relaunch_if_dead(self)
         ctx = await self._browser.new_context(
-            locale="fa-IR", storage_state=_SESSIONS.get(self.username))
+            locale="fa-IR", storage_state=_SESSIONS.get(self._account))
         # Optimize memory/CPU by blocking images, fonts, and media
         async def block_assets(route):
             if route.request.resource_type in ("image", "font", "media"):
@@ -261,15 +264,15 @@ class LMSMain:
                     continue
                 status, _ = await self._api(ctx, "/auth/session/")
                 if status == 200:
-                    _SESSIONS[self.username] = await ctx.storage_state()
-                    _REFUSED.pop(self.username, None)
+                    _SESSIONS[self._account] = await ctx.storage_state()
+                    _REFUSED.pop(self._account, None)
                     logger.info("Login successful")
                     return True
         except Exception as e:
             logger.error(f"Login error: {e}")
             return False
         logger.error(f"Login FAILED — stuck at {page.url.split('?')[0]}")
-        if "/cas/login" in page.url and login_refused(self.username):
+        if "/cas/login" in page.url and login_refused(self._account):
             self.bad_credentials = True
             logger.error(f"CAS refused {MAX_REFUSED} logins in a row — not trying again")
         return False
