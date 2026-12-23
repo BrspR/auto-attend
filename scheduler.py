@@ -186,6 +186,23 @@ def _is_class_in_progress(cls: dict) -> tuple[bool, float]:
     return False, 0
 
 
+def _start_now(lms_main: LMSMain, lms_nima: LMSNima):
+    """Start any class already in progress right away (no initial wait; the retry loop
+    handles "session not live yet"). Otherwise only check that the login works: a class
+    job logs in and reports a bad password itself, and two logins at once can make the
+    check fail and raise a false alarm."""
+    logger.info("Checking for in-progress classes on startup...")
+    started = False
+    for cls in CLASSES:
+        in_progress, elapsed_secs = _is_class_in_progress(cls)
+        if in_progress:
+            started = True
+            logger.info(f"[{cls['name']}] Already in progress ({elapsed_secs/60:.0f} min elapsed) — starting attempts now")
+            asyncio.create_task(attend_job(lms_main, lms_nima, cls, initial_wait_minutes=0))
+    if not started:
+        asyncio.create_task(_startup_login_health(lms_main, lms_nima))
+
+
 async def run_scheduler(username: str, password: str):
     lms_main = LMSMain(username, password)
     lms_nima = LMSNima(username, password)
@@ -215,18 +232,10 @@ async def run_scheduler(username: str, password: str):
     scheduler.add_job(evening_summary_job, CronTrigger(hour=22, minute=0, timezone=TIMEZONE),
                       id="__evening_summary", misfire_grace_time=3600)
 
-    # Two-way command bot (token-gated) + startup login health check
+    # Two-way command bot (token-gated)
     asyncio.create_task(commands.run_poller())
-    asyncio.create_task(_startup_login_health(lms_main, lms_nima))
 
-    # On startup: if any class is already in progress, start attempting immediately
-    # (no initial wait) — the retry loop handles "session not live yet".
-    logger.info("Checking for in-progress classes on startup...")
-    for cls in CLASSES:
-        in_progress, elapsed_secs = _is_class_in_progress(cls)
-        if in_progress:
-            logger.info(f"[{cls['name']}] Already in progress ({elapsed_secs/60:.0f} min elapsed) — starting attempts now")
-            asyncio.create_task(attend_job(lms_main, lms_nima, cls, initial_wait_minutes=0))
+    _start_now(lms_main, lms_nima)
 
     scheduler.start()
     logger.info("Scheduler running. Press Ctrl+C to stop.\n")

@@ -439,6 +439,31 @@ class Scheduler(Base):
         self.assertFalse(any("❌" in t for t in self.sent))
 
 
+class Startup(unittest.IsolatedAsyncioTestCase):
+    async def _start(self, in_progress):
+        import scheduler
+        ran = []
+
+        async def job(*_a, **_k):
+            ran.append("class")
+
+        async def health(*_a):
+            ran.append("health")
+
+        with mock.patch.object(scheduler, "CLASSES", [{"name": "x"}]), \
+                mock.patch.object(scheduler, "_is_class_in_progress", return_value=(in_progress, 0)), \
+                mock.patch.object(scheduler, "attend_job", job), \
+                mock.patch.object(scheduler, "_startup_login_health", health):
+            scheduler._start_now(None, None)
+            await asyncio.sleep(0)
+        return ran
+
+    async def test_login_check_never_runs_next_to_a_class(self):
+        """Two logins at once made the check fail and send a false password alarm."""
+        self.assertEqual(await self._start(True), ["class"])
+        self.assertEqual(await self._start(False), ["health"])
+
+
 class Switches(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
