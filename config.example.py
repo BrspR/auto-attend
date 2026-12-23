@@ -21,7 +21,6 @@ CLASSES = [
         "days": [5, 0],                     # 0=Mon 1=Tue 2=Wed 3=Thu 4=Fri 5=Sat 6=Sun
         "start": "13:00",                   # class start time (24h, Tehran time)
         "end": "15:00",                     # class end time
-        "lms": "main",                      # "main" (Fararoom) or "nima" (Nima)
     },
     # Add more classes below...
 ]

@@ -4,7 +4,7 @@ Automatically logs into AUT's LMS, finds your live class session, clicks the att
 
 **How it works:**
 - Fires at each class's scheduled start time
-- Waits **T+5 min**, then logs in, looks for the running session on **both** Fararoom and Nima, and joins it
+- Waits **T+5 min**, then logs in, looks for the running session (`lms.aut.ac.ir` first, see [Which site](#which-site)), and joins it
 - If it fails (session not live yet, slow network, login hiccup) it **retries every minute** until it works or the class ends — and each retry waits **1.5× longer** for pages to load (capped at 4×), so a slow/unstable connection eventually gets through
 - Once in, it **stays in the room** (Listen-only) until the class really ends (even if it runs over), goes back in if it gets dropped, **auto-answers attendance polls** (نظرسنجی → first option, after a short human-like delay), and posts a plain **«خسته نباشید»** in the chat ~2 min before the end
 - Optional: **push notifications** (Bale) when a class is attended or missed
@@ -78,8 +78,12 @@ Get pinged when a class is attended or missed. Telegram/email are blocked from a
 Iran server, so this uses **Bale**:
 
 1. In Bale, create a bot with `@botfather`, copy its token into `BALE_BOT_TOKEN`.
-2. DM your new bot once, then run `python main.py --notify-test` — it finds your
-   `chat_id`, sends a test message, and prints the id to optionally pin in `.env`.
+2. DM your new bot once, then run `python main.py --notify-test`. It prints the chat id of
+   the last person who wrote to the bot. If that is you, put it in `.env` as `BALE_CHAT_ID`
+   and run it again to get a test message.
+
+Messages only go to `BALE_CHAT_ID` (or, with `--serve`, to the user they are about). If you
+set `INVITE_TOKENS`, that chat must also have activated one with `/token <code>`.
 
 Leave `BALE_BOT_TOKEN` blank and notifications are simply skipped (no errors).
 
@@ -123,20 +127,20 @@ CLASSES = [
         "days": [5, 0],                  # 0=Mon 1=Tue 2=Wed 3=Thu 4=Fri 5=Sat 6=Sun
         "start": "13:00",               # class start (24h, Tehran time)
         "end":   "15:00",               # class end
-        "lms": "main",                  # "main" = Fararoom, "nima" = Nima
     },
 ]
 ```
 
-**Which LMS?**
+### Which site
 
-| System | Site | `lms` value |
-|--------|------|-------------|
-| فراروم (Fararoom) | `lmshome.aut.ac.ir` | `"main"` |
-| نیما (Nima) | `lms.aut.ac.ir` | `"nima"` |
+A teacher uses either `lms.aut.ac.ir` (Nima) or `lmshome.aut.ac.ir` (Fararoom), usually always
+the same one. You don't have to know which:
 
-Teachers switch between the two, so both are always checked; `lms` only says which one
-to look at first. If in doubt use `"main"`.
+1. The bot looks at `lms.aut.ac.ir` twice, because most classes are there.
+2. If nothing is running, the third look is at `lmshome.aut.ac.ir`. Then it starts over.
+3. Once it gets in, it remembers the site (`cache/sites.json`) and starts there next time.
+
+With `--serve`, every sweep looks at `lms.aut.ac.ir` first, then at `lmshome.aut.ac.ir` for the rest.
 
 ---
 
@@ -355,6 +359,7 @@ auto-attend/
 ├── config.example.py   # template to copy from
 ├── lms_main.py         # Fararoom automation (lmshome.aut.ac.ir)
 ├── lms_nima.py         # Nima automation (lms.aut.ac.ir)
+├── sites.py            # which site to look at first for each class
 ├── switches.py         # on/off switches: polls, خسته نباشید
 ├── bbb.py              # staying in the room: audio, polls, chat, end detection
 ├── scheduler.py        # timing and job scheduling

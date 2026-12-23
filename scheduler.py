@@ -14,6 +14,7 @@ from config import (
 from lms_main import LMSMain
 from lms_nima import LMSNima
 import notify
+import sites
 import state
 import commands
 
@@ -22,19 +23,7 @@ logger = logging.getLogger(__name__)
 # APScheduler day_of_week: 0=Mon,1=Tue,2=Wed,3=Thu,4=Fri,5=Sat,6=Sun
 _DAY_MAP = {0: "mon", 1: "tue", 2: "wed", 3: "thu", 4: "fri", 5: "sat", 6: "sun"}
 
-
-async def _attempt(lms_main: LMSMain, lms_nima: LMSNima, cls: dict, timeout_scale: float = 1.0):
-    """Look for the class on both systems and join it. Returns the one it was on, or None."""
-    # Teachers use both systems, so "lms" only says which one to look at first.
-    order = [lms_nima, lms_main] if cls["lms"] == "nima" else [lms_main, lms_nima]
-    for lms in order:
-        # Slower network on later attempts → give the browser more time.
-        lms.timeout_scale = timeout_scale
-        if await lms.attend_class(cls["name"], cls["keywords"]):
-            return lms
-        if lms.bad_credentials:
-            break
-    return None
+REJECTED = "❌ دانشگاه یوزر یا رمزت رو قبول نکرد. اگه رمزت رو تازه عوض کردی، تو ربات هم عوضش کن."
 
 
 async def attend_job(lms_main: LMSMain, lms_nima: LMSNima, cls: dict,
@@ -59,13 +48,21 @@ async def attend_job(lms_main: LMSMain, lms_nima: LMSNima, cls: dict,
         logger.info(f"[{name}] Class job triggered at {now.strftime('%H:%M:%S')} — attempting now")
 
     attempt = 0
+    look = 0   # looks since we were last in the room
     scale = 1.0
     attended = False
     while True:
         attempt += 1
-        logger.info(f"[{name}] Attempt #{attempt} (timeout x{scale:.2f})...")
-        lms = await _attempt(lms_main, lms_nima, cls, timeout_scale=scale)
-        if lms:
+        look += 1
+        site = sites.pick(name, look)
+        lms = lms_nima if site == "nima" else lms_main
+        logger.info(f"[{name}] Attempt #{attempt} on {sites.NAMES[site]} (timeout x{scale:.2f})...")
+        # Slower network on later attempts → give the browser more time.
+        lms.timeout_scale = scale
+        joined = await lms.attend_class(name, cls["keywords"])
+        if joined:
+            sites.remember(name, site)
+            look = 0
             if not attended:
                 attended = True
                 now_hm = datetime.now(tz=TIMEZONE).strftime("%H:%M")
@@ -90,7 +87,7 @@ async def attend_job(lms_main: LMSMain, lms_nima: LMSNima, cls: dict,
             if not attended:
                 state.set_status(name, "failed", "login")
             logger.error(f"[{name}] Username/password rejected — not retrying (could lock the account)")
-            asyncio.create_task(notify.send_async("❌ دانشگاه یوزر/رمز رو قبول نکرد — .env رو چک کن"))
+            asyncio.create_task(notify.send_async(REJECTED))
             return
 
         if datetime.now(tz=TIMEZONE) >= class_end:
@@ -105,7 +102,7 @@ async def attend_job(lms_main: LMSMain, lms_nima: LMSNima, cls: dict,
             asyncio.create_task(notify.send_async(f"❌ حاضری ثبت نشد: {name} — بعد از {attempt} تلاش (استاد جلسه رو شروع نکرد؟)"))
             return
 
-        if not lms:
+        if not joined:
             scale = min(scale * TIMEOUT_GROWTH, MAX_TIMEOUT_SCALE)
         logger.info(f"[{name}] Next look in {RETRY_INTERVAL_MINUTES} min (timeout x{scale:.2f})")
         await asyncio.sleep(RETRY_INTERVAL_MINUTES * 60)
@@ -150,24 +147,22 @@ async def evening_summary_job():
 
 
 async def _startup_login_health(lms_main: LMSMain, lms_nima: LMSNima):
-    """Quick login probe at startup — alert if credentials are broken."""
-    try:
-        ctx, page = await lms_main._new_page()
-        ok_main = await lms_main._login_page(page)
-        await ctx.close()
-    except Exception:
-        ok_main = False
-    try:
-        ctx, page = await lms_nima._new_page()
-        ok_nima = await lms_nima._login_page(page)
-        await ctx.close()
-    except Exception:
-        ok_nima = False
-    if not ok_main or not ok_nima:
-        broken = ", ".join(n for n, ok in (("فراروم", ok_main), ("نیما", ok_nima)) if not ok)
-        await notify.send_async(f"⚠️ ورود ناموفق به {broken} — یوزر/رمز را در .env چک کن")
-    else:
-        logger.info("[health] startup login check: both OK")
+    """Quick login probe at startup. Only a password the university itself rejected is worth
+    a message: a slow or closed site is just logged, the class job tries again anyway."""
+    for site, lms in (("nima", lms_nima), ("main", lms_main)):
+        ok = False
+        try:
+            ctx, page = await lms._new_page()
+            try:
+                ok = await lms._login_page(page)
+            finally:
+                await ctx.close()
+        except Exception as e:
+            logger.warning(f"[health] {sites.NAMES[site]}: {e}")
+        if lms.bad_credentials:
+            await notify.send_async(REJECTED)
+            return
+        logger.info(f"[health] {sites.NAMES[site]}: {'login OK' if ok else 'did not open, will try again at class time'}")
 
 
 def _is_class_in_progress(cls: dict) -> tuple[bool, float]:

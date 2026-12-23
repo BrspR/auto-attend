@@ -23,6 +23,9 @@ import bbb
 import config
 import lms_main
 import lms_nima
+import notify
+import scheduler
+import sites
 import switches
 import users
 import worker
@@ -62,7 +65,7 @@ class Site:
         self.bbb_pages = []          # served once each before the normal room page: (html, status)
         self.cas_reply = None        # what CAS says instead of a clear "wrong password"
         self.join_extra = {}
-        self.nima_rows, self.nima_room = [], "<attendee-panel>x</attendee-panel>"
+        self.nima_rows, self.nima_room = [["درس دیگر", "شروع نشده", "0"]], "<attendee-panel>x</attendee-panel>"
         now = datetime.now(tz=config.TIMEZONE)
         self.meeting = {
             "id": "m1", "offering": "o1", "provider": "", "status": "scheduled", "time_state": "window_open",
@@ -188,6 +191,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
             (lms_main, "REJOIN_WAIT_SECS", 0.2), (lms_nima, "REJOIN_WAIT_SECS", 0.2),
             (bbb, "POLL_CHECK_SECS", 0.2), (bbb.random, "uniform", lambda a, b: 0),
             (switches, "FILE", Path(tmp.name) / "switches.json"),
+            (sites, "FILE", Path(tmp.name) / "sites.json"), (scheduler, "RETRY_INTERVAL_MINUTES", 0),
             (bbb, "__file__", tmp.name + "/bbb.py"),   # screenshots
             (bbb, "_dump", nothing), (bbb.notify, "send_photo_async", nothing), (bbb.notify, "send_async", record),
         ):
@@ -409,6 +413,33 @@ class Worker(Base):
             self.assertEqual(w.held, {})                 # free to catch the next session
 
 
+    async def test_lms_first_then_lmshome_for_the_rest(self):
+        looked = []
+
+        def fake(site):
+            class Fake:
+                bad_credentials = False
+                def __init__(self, *_): pass
+                async def start(self): pass
+                async def stop(self): pass
+                async def list_all_lessons(self): return []
+
+                async def find_live(self, names):
+                    looked.append((site, names))
+                    return {"a": "a"}
+
+                async def check_live_many(self, lessons):
+                    looked.append((site, [l["name"] for l in lessons]))
+                    return {}
+            return Fake
+
+        w = worker.UserWorker("7", "u", "good")
+        w.main_classes = [{"name": n, "url": n} for n in "ab"]
+        with mock.patch.object(worker, "LMSNima", fake("nima")), mock.patch.object(worker, "LMSMain", fake("main")), \
+                mock.patch.object(w, "_track", lambda coro: coro.close()):
+            await w._check_cycle()
+        self.assertEqual(looked, [("nima", ["a", "b"]), ("main", ["b"])])
+
     async def test_rejected_password_stops_the_worker(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(users, "USER_DIR", Path(d)), \
                 mock.patch.object(worker, "append_user_log", lambda *a: None), \
@@ -422,12 +453,12 @@ class Worker(Base):
 
 class Scheduler(Base):
     async def test_stays_past_the_scheduled_end(self):
-        import scheduler
         s = self.site
         s.running = True
         main_lms, nima = await self.open(lms_main.LMSMain), await self.open(lms_nima.LMSNima)
         past = (datetime.now(tz=config.TIMEZONE) - timedelta(minutes=1)).strftime("%H:%M")
-        cls = {"name": NAME, "keywords": [NAME], "lms": "main", "end": past}
+        cls = {"name": NAME, "keywords": [NAME], "end": past}
+        sites.remember(NAME, "main")
         with mock.patch.object(lms_main, "_load_cache", lambda: {NAME: s.base + "/panel/myLesson/4051/1234567/02"}):
             job = asyncio.create_task(scheduler.attend_job(main_lms, nima, cls, initial_wait_minutes=0))
             await until(lambda: "audio" in s.log)
@@ -438,10 +469,30 @@ class Scheduler(Base):
         self.assertEqual(sum("✅" in t for t in self.sent), 1)
         self.assertFalse(any("❌" in t for t in self.sent))
 
+    async def test_which_site_is_looked_at(self):
+        looked = []
+
+        class Fake:
+            bad_credentials, present_elsewhere = False, ()
+
+            def __init__(self, site): self.site = site
+
+            async def attend_class(self, *_):
+                looked.append(self.site)
+                return self.site == "main"
+
+            async def attend_and_hold(self, *_): return "kicked"
+
+        cls = {"name": NAME, "keywords": [NAME], "end": "23:59"}
+        for expected in (["nima", "nima", "main"], ["main"]):     # unknown, then remembered
+            looked.clear()
+            await scheduler.attend_job(Fake("main"), Fake("nima"), cls, initial_wait_minutes=0)
+            self.assertEqual(looked, expected)
+        self.assertEqual([sites.pick(NAME, n) for n in range(1, 7)], ["main", "main", "nima"] * 2)
+
 
 class Startup(unittest.IsolatedAsyncioTestCase):
     async def _start(self, in_progress):
-        import scheduler
         ran = []
 
         async def job(*_a, **_k):
@@ -462,6 +513,47 @@ class Startup(unittest.IsolatedAsyncioTestCase):
         """Two logins at once made the check fail and send a false password alarm."""
         self.assertEqual(await self._start(True), ["class"])
         self.assertEqual(await self._start(False), ["health"])
+
+    async def test_only_a_rejected_password_is_reported(self):
+        class Fake:
+            def __init__(self, bad): self.bad_credentials = bad
+            async def _new_page(self): return mock.AsyncMock(), None
+            async def _login_page(self, _): return False
+
+        for bad, messages in ((False, 0), (True, 1)):
+            sent = mock.AsyncMock()
+            with mock.patch.object(notify, "send_async", sent):
+                await scheduler._startup_login_health(Fake(bad), Fake(bad))
+            self.assertEqual(sent.await_count, messages)
+
+
+class Messages(unittest.IsolatedAsyncioTestCase):
+    async def _receivers(self, owner, tokens, bind=None):
+        got = []
+
+        def api(method, params, timeout=15):
+            if method == "getUpdates":       # a stranger wrote to the bot last
+                return {"result": [{"message": {"chat": {"id": 666}}}]}
+            got.append(params["chat_id"])
+            return {"ok": True}
+
+        async def go():
+            if bind:
+                notify.bind_chat(bind)
+            await notify.send_async("x")
+
+        with mock.patch.object(notify, "_api", api), mock.patch.object(users, "VALID_TOKENS", tokens), \
+                mock.patch.object(users, "_load_invites", lambda: {"t": {"used_by": "1"}}), \
+                mock.patch.dict("os.environ", {"BALE_BOT_TOKEN": "x", "BALE_CHAT_ID": owner}):
+            await asyncio.create_task(go())
+        return got
+
+    async def test_only_the_right_person_gets_them(self):
+        self.assertEqual(await self._receivers("1", {"t"}), ["1"])
+        self.assertEqual(await self._receivers("", {"t"}), [])          # never the last person who wrote
+        self.assertEqual(await self._receivers("2", {"t"}), [])         # no token, no messages
+        self.assertEqual(await self._receivers("2", set()), ["2"])      # bot without tokens
+        self.assertEqual(await self._receivers("1", {"t"}, bind="5"), ["5"])   # a user's own worker
 
 
 class Switches(unittest.IsolatedAsyncioTestCase):

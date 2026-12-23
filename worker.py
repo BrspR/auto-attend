@@ -12,7 +12,7 @@ skipped or capped — being visibly present in the BBB room for the full class i
 whole point, so the box must simply be sized for the worst-case overlap.
 
 Teachers use both systems, sometimes for the same course, so every sweep looks for each
-class on Fararoom (BigBlueButton) AND on Nima.
+class on Nima first, then on Fararoom (BigBlueButton).
 """
 import asyncio
 import logging
@@ -115,7 +115,7 @@ class UserWorker:
         window_end   = now.replace(hour=eh, minute=em, second=0, microsecond=0) + timedelta(minutes=10)
         return window_start <= now <= window_end
 
-    # ---- one Fararoom + Nima sweep ----
+    # ---- one Nima + Fararoom sweep ----
     async def _sync_term(self, lms: LMSMain):
         """Once a day: when a new semester has started, replace last term's classes with
         this term's (their old URLs can never go live again)."""
@@ -151,7 +151,31 @@ class UserWorker:
 
     async def _check_cycle(self):
         now = time.time()
-        # --- Fararoom: ONE login/context for the whole sweep ---
+        # --- lms.aut.ac.ir (Nima) first, most classes are there. One page shows every started
+        # session; classes the user added by hand are matched by name in their time window. ---
+        wanted = {l["name"]: (self.held, l["url"]) for l in self.main_classes}
+        for c in self.nima_classes:
+            if self._in_nima_window(c):
+                wanted.setdefault(c["name"], (self.nima_held, c["name"]))
+        wanted = {n: (held, key) for n, (held, key) in wanted.items() if held.get(key, 0) <= now}
+        if wanted:
+            started: dict[str, str] = {}
+            async with _check_sem:
+                nima = LMSNima(self.username, self.password)
+                try:
+                    await nima.start()
+                    started = await nima.find_live(list(wanted))
+                except Exception as e:
+                    logger.warning(f"[user {self.chat_id}] nima sweep error: {e}")
+                finally:
+                    await nima.stop()
+            if nima.bad_credentials:
+                await self._reject_credentials()
+                return
+            for name in started:
+                self._spawn_nima_hold(name, *wanted[name])
+
+        # --- then lmshome.aut.ac.ir (Fararoom) for the rest: ONE login/context for the sweep ---
         live: dict[str, bool] = {}
         async with _check_sem:
             lms = LMSMain(self.username, self.password)
@@ -171,31 +195,6 @@ class UserWorker:
         for lesson in self.main_classes:
             if live.get(lesson["url"]):
                 self._spawn_main_hold(lesson)
-
-        # --- Nima: one page shows every started session. Classes the user added by hand
-        # are matched by name inside their own time window. ---
-        wanted = {l["name"]: (self.held, l["url"]) for l in self.main_classes}
-        for c in self.nima_classes:
-            if self._in_nima_window(c):
-                wanted.setdefault(c["name"], (self.nima_held, c["name"]))
-        wanted = {n: (held, key) for n, (held, key) in wanted.items() if held.get(key, 0) <= now}
-        if not wanted:
-            return
-        started: dict[str, str] = {}
-        async with _check_sem:
-            nima = LMSNima(self.username, self.password)
-            try:
-                await nima.start()
-                started = await nima.find_live(list(wanted))
-            except Exception as e:
-                logger.warning(f"[user {self.chat_id}] nima sweep error: {e}")
-            finally:
-                await nima.stop()
-        if nima.bad_credentials:
-            await self._reject_credentials()
-            return
-        for name in started:
-            self._spawn_nima_hold(name, *wanted[name])
 
     def _spawn_main_hold(self, lesson: dict):
         name, url = lesson["name"], lesson["url"]

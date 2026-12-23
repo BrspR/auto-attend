@@ -7,8 +7,11 @@ Dependency-free (stdlib urllib) so there's no extra wheel to ship to the server.
 Setup:
   1. In the Bale app, talk to @botfather, create a bot, copy its TOKEN.
   2. Put BALE_BOT_TOKEN=<token> in .env, then DM your new bot once (say "hi").
-  3. Run `python main.py --notify-test` — it auto-finds your chat_id, sends a test,
-     and prints the chat_id to optionally pin as BALE_CHAT_ID in .env.
+  3. Run `python main.py --notify-test` — it prints the chat_id of the last person who
+     wrote to the bot. Put it in .env as BALE_CHAT_ID if that is you, and run it again.
+
+Messages only go to the person they are about: the user a worker runs for, or in
+single-user mode BALE_CHAT_ID. Nobody else, and never a guess.
 
 If BALE_BOT_TOKEN is unset, every call is a silent no-op, so the bot runs fine
 without notifications configured.
@@ -45,14 +48,16 @@ def _token() -> str:
     return os.getenv("BALE_BOT_TOKEN", "").strip()
 
 
-def _resolve_chat_id(chat_id) -> str | None:
-    if chat_id:
-        return str(chat_id)
-    bound = _chat_ctx.get()
-    if bound:
-        return bound
+def owner_chat() -> str | None:
+    """The single-user owner's chat. When the bot uses invite tokens, it must have
+    activated one: a chat without a token gets no messages."""
+    import users
     env = os.getenv("BALE_CHAT_ID", "").strip()
-    return env or discover_chat_id()
+    return env if env and (not users.VALID_TOKENS or users.has_token(env)) else None
+
+
+def _resolve_chat_id(chat_id) -> str | None:
+    return str(chat_id) if chat_id else _chat_ctx.get() or owner_chat()
 
 
 def _api(method: str, params: dict, timeout: int = 15) -> dict:
@@ -135,7 +140,7 @@ def send(text: str, chat_id=None) -> bool:
         return False
     chat_id = _resolve_chat_id(chat_id)
     if not chat_id:
-        logger.warning("[notify] token set but no chat_id — DM your bot once, then set BALE_CHAT_ID")
+        logger.warning("[notify] token set but nobody to send to — set BALE_CHAT_ID to a chat that activated a token")
         return False
     try:
         res = _api("sendMessage", {"chat_id": chat_id, "text": text})
@@ -184,10 +189,12 @@ async def send_async(text: str, chat_id=None) -> bool:
     """Non-blocking send for use inside the asyncio scheduler."""
     if not _token():
         return False
+    chat_id = _resolve_chat_id(chat_id)   # here, not in the thread: bind_chat is not visible there
     return await asyncio.get_event_loop().run_in_executor(None, lambda: send(text, chat_id))
 
 
 async def send_photo_async(path: str, caption: str = "", chat_id=None) -> bool:
     if not _token():
         return False
+    chat_id = _resolve_chat_id(chat_id)
     return await asyncio.get_event_loop().run_in_executor(None, lambda: send_photo(path, caption, chat_id))

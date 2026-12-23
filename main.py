@@ -79,31 +79,20 @@ async def cmd_test_login(username: str, password: str):
     day_names = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri", 5: "Sat", 6: "Sun"}
     for cls in CLASSES:
         days = ", ".join(day_names[d] for d in cls["days"])
-        lms_label = "Fararoom (main)" if cls["lms"] == "main" else "Nima"
-        ok = main_ok if cls["lms"] == "main" else nima_ok
-        status = "✓" if ok else "✗ (login failed)"
-        logger.info(f"  {status}  {cls['name']}  [{days}]  {cls['start']}–{cls['end']}  ({lms_label})")
+        logger.info(f"  {cls['name']}  [{days}]  {cls['start']}–{cls['end']}")
 
 
 async def cmd_discover(username: str, password: str):
     from lms_main import LMSMain
-    from lms_nima import LMSNima
     from config import CLASSES
-
-    main_classes = CLASSES   # any class may be held on Fararoom, whatever its "lms" says
-    nima_classes = [cls for cls in CLASSES if cls["lms"] == "nima"]
 
     lms = LMSMain(username, password)
     await lms.start()
     logger.info("=== Discovering Fararoom class URLs ===")
-    main_found = await lms.discover_all_urls(main_classes)
-    logger.info(f"Fararoom: {len(main_found)}/{len(main_classes)} URLs found")
+    main_found = await lms.discover_all_urls(CLASSES)
+    logger.info(f"Fararoom: {len(main_found)}/{len(CLASSES)} URLs found (Nima needs none)")
     lessons = await lms.list_all_lessons()
     await lms.stop()
-
-    nima = LMSNima(username, password)
-    logger.info("\n=== Nima classes ===")
-    await nima.discover_all_urls(nima_classes)
 
     logger.info("\n=== This term's classes (for config.py) ===")
     for l in lessons:
@@ -115,11 +104,16 @@ def cmd_notify_test():
     if not notify._token():
         logger.error("BALE_BOT_TOKEN is not set in .env — add it first (see notify.py header)")
         return
-    chat_id = os.getenv("BALE_CHAT_ID", "").strip() or notify.discover_chat_id()
-    if not chat_id:
-        logger.error("No chat_id found. DM your bot once in Bale (say 'hi'), then re-run --notify-test")
+    if not os.getenv("BALE_CHAT_ID", "").strip():
+        found = notify.discover_chat_id()
+        if found:
+            logger.info(f"Last person who wrote to the bot: {found}. If that is you, put it in .env as BALE_CHAT_ID and re-run")
+        else:
+            logger.error("No chat found. DM your bot once in Bale (say 'hi'), then re-run --notify-test")
         return
-    logger.info(f"Your chat_id is: {chat_id}  (optionally pin it as BALE_CHAT_ID in .env)")
+    if not notify.owner_chat():
+        logger.error("BALE_CHAT_ID has not activated an invite token. Send the bot /token <code> from that chat first")
+        return
     ok = notify.send("✅ تست اعلان — ربات حاضری به Bale وصل شد")
     logger.info("Test notification SENT ✓" if ok else "Test notification FAILED — check token/chat_id")
 
@@ -174,6 +168,7 @@ def cmd_show_tokens():
 def cmd_dry_run():
     from config import CLASSES, TIMEZONE
     from scheduler import _is_class_in_progress
+    import sites
 
     now = datetime.now(tz=TIMEZONE)
     day_names = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri", 5: "Sat", 6: "Sun"}
@@ -191,7 +186,7 @@ def cmd_dry_run():
         logger.info(
             f"  {cls['name']}\n"
             f"    Time: {cls['start']} – {cls['end']}\n"
-            f"    LMS:  {cls['lms']}\n"
+            f"    Site: {sites.NAMES[sites.usual(cls['name'])]} first\n"
             f"    Status: {status}\n"
             f"    First attempt at T+{FIRST_TRY_MINUTES} min, then retries every "
             f"{RETRY_INTERVAL_MINUTES} min until it works or the class ends\n"

@@ -10,6 +10,7 @@ user_data/
 # browser cache and session data
 cache/class_urls.json
 cache/switches.json
+cache/sites.json
 
 # python
 .venv/

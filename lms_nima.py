@@ -220,12 +220,6 @@ class LMSNima:
         finally:
             await ctx.close()
 
-    async def discover_all_urls(self, classes: list[dict]) -> dict[str, str]:
-        """Nima has no per-class URL: sessions are found on the panel when they start."""
-        for cls in classes:
-            logger.info(f"[Nima] {cls['name']}: no URL needed — found on the panel when it starts")
-        return {}
-
     async def _join(self, page: Page, class_name: str, keywords: list[str]) -> tuple | None:
         """Join this class's session from the panel. Returns (room tab, class end) or None."""
         self.present_elsewhere.discard(class_name)

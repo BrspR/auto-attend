@@ -163,6 +163,11 @@ def redeem_invite(token: str, chat_id) -> bool:
     return True
 
 
+def has_token(chat_id) -> bool:
+    """True if this chat activated the bot with an invite token."""
+    return any(inv.get("used_by") == str(chat_id) for inv in _load_invites().values())
+
+
 # ── user CRUD ─────────────────────────────────────────────────────────────────
 
 def count() -> int:
